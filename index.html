@@ -304,6 +304,7 @@ async function open(z) {
   write("<body style='background:#000'></body>");
   recent = [z.id, ...recent.filter(id => id !== z.id)].slice(0, 40); LS.set("recent", recent);
   if (location.hash !== "#" + z.id) history.replaceState(null, "", "#" + z.id);
+  window.gnlGameChanged?.();
   try {
     const html = await fetchGame(z);
     if (cur !== z) return;
@@ -314,6 +315,7 @@ async function open(z) {
 }
 function close() {
   cur = null; write(""); $("player").classList.remove("on"); document.body.style.overflow = "";
+  window.gnlGameChanged?.();
   history.replaceState(null, "", location.pathname + location.search);
   if (src.value === "recent") refresh();
 }
@@ -345,14 +347,125 @@ load().then(() => {
 });
 if ("serviceWorker" in navigator) addEventListener("load", () => navigator.serviceWorker.register("sw.js").catch(() => {}));
 
-// ── Online count: say "still here" every 2 min (counted on GN 2.0's status light and the status page) ──
+// ── Online count + Admin Panel sessions (same as GN 2.0's js/presence.js and js/botcheck.js) ──
+// Nothing is counted until a real click, tap, key or mouse move, so bots that only
+// load the page never show up. Then: a "still here" note every 2 min (with the game
+// open), session details once per visit (browser, system, screen, bot score), and a
+// check whether an admin booted this browser.
 (() => {
   const P = "gn-math-dfd85", K = "AIzaSyCVUtHKcMZCs7aaCcO_Gp8fmy41MZnjqcs";
+  const DOCS = `projects/${P}/databases/(default)/documents`, API = `https://firestore.googleapis.com/v1/${DOCS}`;
+  const EVERY = 120000, ACTIVE = 300000, HOURS6 = 6 * 3600000;
   let id = LS.get("pid", "");
   if (!/^[A-Za-z0-9]{20}$/.test(id)) { const a = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789"; id = Array.from(crypto.getRandomValues(new Uint8Array(20)), b => a[b % 62]).join(""); LS.set("pid", id); }
-  const beat = () => document.hidden || fetch(`https://firestore.googleapis.com/v1/projects/${P}/databases/(default)/documents:commit?key=${K}`, { method: "POST", headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ writes: [{ update: { name: `projects/${P}/databases/(default)/documents/presence/${id}`, fields: { s: { stringValue: "light" } } }, updateTransforms: [{ fieldPath: "t", setToServerValue: "REQUEST_TIME" }] }] }) }).catch(() => {});
-  setTimeout(beat, 5000); setInterval(beat, 120000);
+  const commit = (doc, fields, stamp) => fetch(`${API}:commit?key=${K}`, { method: "POST", headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ writes: [{ update: { name: `${DOCS}/${doc}/${id}`, fields }, updateTransforms: [{ fieldPath: stamp, setToServerValue: "REQUEST_TIME" }] }] }) })
+    .then(r => { if (!r.ok) throw new Error("HTTP " + r.status); });
+  const str = (v, n) => ({ stringValue: String(v || "").slice(0, n) });
+
+  // Soft signs of a bot (they don't block anyone, just show as the bot score)
+  const flags = []; let score = 0, t0 = 0;
+  const flag = (f, n) => { if (!flags.includes(f)) { flags.push(f); score += n; } };
+  function botCheck() {
+    const n = navigator, ua = n.userAgent || "";
+    try {
+      const gl = document.createElement("canvas").getContext("webgl");
+      if (gl) {
+        const x = gl.getExtension("WEBGL_debug_renderer_info");
+        if (/SwiftShader|llvmpipe|softpipe|Microsoft Basic Render/i.test(String(gl.getParameter(x ? x.UNMASKED_RENDERER_WEBGL : gl.RENDERER) || ""))) flag("soft-gpu", 2);
+        gl.getExtension("WEBGL_lose_context")?.loseContext();
+      } else flag("no-webgl", 1);
+    } catch {}
+    if (!outerWidth || !outerHeight) flag("no-window", 2);
+    if (!n.languages || !n.languages.length) flag("no-lang", 2);
+    if (/Chrome\//.test(ua) && !/Mobile|Android/.test(ua) && n.plugins && n.plugins.length === 0) flag("no-plugins", 1);
+    if (/iPhone|iPad|Android.+Mobile/.test(ua) && !n.maxTouchPoints) flag("no-touch", 2);
+    let tz = ""; try { tz = Intl.DateTimeFormat().resolvedOptions().timeZone || ""; } catch {}
+    if (!tz || tz === "UTC" || tz === "Etc/UTC") flag("utc", 1);
+    if (t0 < 150) flag("instant-input", 1);
+  }
+  function details() {
+    const ua = navigator.userAgent || "", uad = navigator.userAgentData;
+    const m = re => { const r = re.exec(ua); return r ? r[1].split(".")[0] : ""; };
+    let b = "Other", os = "Other";
+    if (/Edg\//.test(ua)) b = "Edge " + m(/Edg\/([\d.]+)/);
+    else if (/OPR\//.test(ua)) b = "Opera " + m(/OPR\/([\d.]+)/);
+    else if (/Firefox\//.test(ua)) b = "Firefox " + m(/Firefox\/([\d.]+)/);
+    else if (/CriOS\//.test(ua)) b = "Chrome (iOS) " + m(/CriOS\/([\d.]+)/);
+    else if (/Chrome\//.test(ua)) b = "Chrome " + m(/Chrome\/([\d.]+)/);
+    else if (/Safari\//.test(ua) && /Version\//.test(ua)) b = "Safari " + m(/Version\/([\d.]+)/);
+    if (/CrOS/.test(ua) || uad?.platform === "Chrome OS") os = "ChromeOS";
+    else if (/Windows NT 10/.test(ua)) os = "Windows 10/11";
+    else if (/Windows NT/.test(ua)) os = "Windows";
+    else if (/iPhone|iPad|iPod/.test(ua)) os = "iOS";
+    else if (/Mac OS X/.test(ua)) os = navigator.maxTouchPoints > 1 ? "iPadOS" : "macOS";
+    else if (/Android/.test(ua)) os = "Android " + m(/Android ([\d.]+)/);
+    else if (/Linux/.test(ua)) os = "Linux";
+    const phone = uad?.mobile || /Mobi|iPhone|Android.+Mobile/.test(ua), tablet = !phone && (/iPad|Tablet|Android/.test(ua) || os === "iPadOS");
+    let tz = ""; try { tz = Intl.DateTimeFormat().resolvedOptions().timeZone || ""; } catch {}
+    return { s: { stringValue: "light" }, b: str(b, 40), os: str(os, 40), d: str(phone ? "phone" : tablet ? "tablet" : "computer", 10),
+      sc: str(`${screen.width || 0}x${screen.height || 0}`, 12), lang: str(navigator.language, 20), tz: str(tz, 60), host: str(location.host, 100),
+      bs: { integerValue: String(Math.min(99, score)) }, bf: str(flags.join(" "), 60) };
+  }
+
+  // Booted by an admin: close the game and show the "removed" screen (games save in this browser)
+  let booted = false;
+  function showBoot(until, reason) {
+    booted = true; LS.set("boot", { until, reason });
+    try { if (cur) close(); } catch {}
+    const esc = x => String(x).replace(/[&<>"']/g, c => "&#" + c.charCodeAt(0) + ";");
+    const forever = until > Date.now() + 5 * 365 * 86400000;
+    const el = document.createElement("div");
+    el.style.cssText = "position:fixed;inset:0;z-index:2147483647;display:flex;align-items:center;justify-content:center;padding:24px;background:#0b0b10;color:#fff;font:16px/1.5 system-ui,sans-serif;text-align:center";
+    el.innerHTML = `<div style="max-width:420px"><h2 style="margin:0 0 8px;font-size:24px">You've been removed from GN 2.0</h2>${reason ? `<p style="margin:0 0 8px">Reason: ${esc(reason)}</p>` : ""}<p style="margin:0;opacity:.75">${forever ? "An admin removed this session." : `You can come back after ${esc(new Date(until).toLocaleString([], { dateStyle: "medium", timeStyle: "short" }))}.`} Your game progress was saved.</p></div>`;
+    document.body.appendChild(el); document.documentElement.style.overflow = "hidden";
+  }
+  async function checkBoot() {
+    try {
+      const r = await fetch(`${API}/boots/${id}?key=${K}`);
+      const f = r.ok ? (await r.json()).fields || {} : null;
+      const until = Date.parse(f?.until?.timestampValue || "") || 0;
+      if (until > Date.now()) { if (!booted) showBoot(until, f.reason?.stringValue || ""); }
+      else if (r.ok || r.status === 404) { const was = booted; LS.set("boot", null); if (was) location.reload(); }
+    } catch {}
+  }
+  const kept = LS.get("boot", null);
+  if (kept && kept.until > Date.now()) showBoot(kept.until, kept.reason);
+
+  // Tabs in this browser share one id, so one note covers them all
+  let lastBeat = 0, sentGame = "";
+  const game = () => cur && !document.hidden && /^\d{1,7}$/.test(String(cur.id)) ? String(cur.id) : "";
+  async function beat(force) {
+    if (document.hidden && !force) return;
+    const prev = LS.get("beat", 0);
+    if (!force && Date.now() - prev < EVERY - 30000) return;
+    const newVisit = Date.now() - prev > ACTIVE;
+    LS.set("beat", Date.now()); lastBeat = Date.now();
+    if (!booted) {
+      const g = game(); sentGame = g;
+      const f = { s: { stringValue: "light" } }; if (g) f.g = { stringValue: g };
+      commit("presence", f, "t").catch(() => {});
+      if (newVisit && Date.now() - LS.get("nosess", 0) > HOURS6) {
+        botCheck();
+        commit("sessions", details(), "st").catch(e => { if (/403/.test(e.message)) LS.set("nosess", Date.now()); });
+      }
+    }
+    checkBoot();
+  }
+  // Opening or closing a game updates "Playing" within about 20 seconds
+  let soon = 0;
+  window.gnlGameChanged = () => { clearTimeout(soon); soon = setTimeout(() => { if (game() !== sentGame) beat(true); }, Math.max(1500, 20000 - (Date.now() - lastBeat))); };
+
+  const evs = ["pointerdown", "keydown", "touchstart", "wheel", "mousemove"];
+  const human = e => {
+    // Not from a person: made by a script, or the move Chrome sends by itself when a page loads (it never actually moves)
+    if (e.isTrusted === false || (e.type === "mousemove" && !e.movementX && !e.movementY)) return;
+    evs.forEach(t => removeEventListener(t, human, true));
+    t0 = performance.now();
+    setTimeout(() => { beat(); setInterval(beat, 30000); }, 1500);
+  };
+  evs.forEach(t => addEventListener(t, human, { capture: true, passive: true }));
+  document.addEventListener("visibilitychange", () => { if (lastBeat && !document.hidden) beat(); });
 })();
 </script>
 </body>
