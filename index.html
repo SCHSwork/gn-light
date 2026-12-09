@@ -350,8 +350,11 @@ if ("serviceWorker" in navigator) addEventListener("load", () => navigator.servi
 // ── Online count + Admin Panel sessions (same as GN 2.0's js/presence.js and js/botcheck.js) ──
 // Nothing is counted until a real click, tap, key or mouse move, so bots that only
 // load the page never show up. Then: a "still here" note every 2 min (with the game
-// open), session details once per visit (browser, system, screen, bot score), and a
-// check whether an admin booted this browser.
+// open), session details once per visit (browser, system, screen, bot score), and
+// the live link to the GN 2.0 Server (/api/live), which brings pranks, jumpscares,
+// Find screen and boots the moment an admin sends them, without checking Firebase.
+// The prank code itself (GN 2.0's js/identify.js) only loads when one arrives.
+// While the link is down, boots are checked with each "still here" instead.
 (() => {
   const P = "gn-math-dfd85", K = "AIzaSyCVUtHKcMZCs7aaCcO_Gp8fmy41MZnjqcs";
   const DOCS = `projects/${P}/databases/(default)/documents`, API = `https://firestore.googleapis.com/v1/${DOCS}`;
@@ -420,9 +423,14 @@ if ("serviceWorker" in navigator) addEventListener("load", () => navigator.servi
     el.innerHTML = `<div style="max-width:420px"><h2 style="margin:0 0 8px;font-size:24px">You've been removed from GN 2.0</h2>${reason ? `<p style="margin:0 0 8px">Reason: ${esc(reason)}</p>` : ""}<p style="margin:0;opacity:.75">${forever ? "An admin removed this session." : `You can come back after ${esc(new Date(until).toLocaleString([], { dateStyle: "medium", timeStyle: "short" }))}.`} Your game progress was saved.</p></div>`;
     document.body.appendChild(el); document.documentElement.style.overflow = "hidden";
   }
+  // (bootNews counts boots and lifts from the live link: an answer to a check that
+  // started before one of those is out of date, and used to undo the boot)
+  let bootNews = 0;
   async function checkBoot() {
+    const asked = bootNews;
     try {
       const r = await fetch(`${API}/boots/${id}?key=${K}`);
+      if (asked !== bootNews) return;
       const f = r.ok ? (await r.json()).fields || {} : null;
       const until = Date.parse(f?.until?.timestampValue || "") || 0;
       if (until > Date.now()) { if (!booted) showBoot(until, f.reason?.stringValue || ""); }
@@ -431,6 +439,63 @@ if ("serviceWorker" in navigator) addEventListener("load", () => navigator.servi
   }
   const kept = LS.get("boot", null);
   if (kept && kept.until > Date.now()) showBoot(kept.until, kept.reason);
+
+  // ── Live link ──
+  const LIVE = "https://data.learnresearch.org/api/live/";
+  const PRANK_CODE = "https://schswork.github.io/math/js/identify.js";
+  let live = null, liveUp = false, lastAt = 0, prankCode = null;
+  // The receipt the Admin Panel shows: "ok", "hidden" (not looking yet), "locked"
+  // (a controls prank couldn't reach a game from another site) or "failed"
+  const receipt = r => fetch(`${API}:commit?key=${K}`, { method: "POST", headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ writes: [{ update: { name: `${DOCS}/identify/${id}`, fields: { r: { stringValue: r } } }, updateMask: { fieldPaths: ["r"] },
+      updateTransforms: [{ fieldPath: "got", setToServerValue: "REQUEST_TIME" }], currentDocument: { exists: true } }] }) }).catch(() => {});
+  // GN 2.0's prank code, pointed at GN Light's player and game frame
+  const loadPrankCode = () => prankCode || (prankCode = new Promise((ok, no) => {
+    try {
+      Object.defineProperty(window, "zoneFrame", { configurable: true, get: () => $("frame") });
+      Object.defineProperty(window, "zoneViewer", { configurable: true, get: () => ({ style: { display: $("player").classList.contains("on") ? "flex" : "none" } }) });
+    } catch {}
+    const sc = document.createElement("script");
+    sc.src = PRANK_CODE; sc.onload = ok; sc.onerror = () => { prankCode = null; no(); };
+    document.head.appendChild(sc);
+  }));
+  // Tabs of this browser all hear it: the one being looked at plays it (once)
+  const played = at => LS.get("idplayed", 0) === at;
+  function gotIdentify(d) {
+    if (!d || !d.at || d.at <= lastAt || booted) return;
+    lastAt = d.at;
+    const run = () => {
+      if (played(d.at)) return;
+      LS.set("idplayed", d.at);
+      loadPrankCode().then(() => {
+        if (d.k === "troll") receipt(gnTroll(String(d.t || ""), String(d.x || ""), String(d.by || "")) === "locked" ? "locked" : "ok");
+        else if (d.k === "scare") { gnJumpscare(String(d.u || ""), d.m === "instant" ? "instant" : "buildup"); receipt("ok"); }
+        else gnShowIdentify({ c: String(d.c || ""), n: Number(d.n), until: Date.now() + 30000 });
+      }, () => { if (d.k !== "find") receipt("failed"); });
+    };
+    if (!document.hidden || d.k === "find") return run();
+    setTimeout(() => {
+      if (played(d.at)) return;
+      receipt("hidden");
+      const giveUp = Date.now() + 10 * 60000;
+      const onShow = () => {
+        if (document.hidden) return;
+        document.removeEventListener("visibilitychange", onShow);
+        if (Date.now() < giveUp && lastAt === d.at) run();
+      };
+      document.addEventListener("visibilitychange", onShow);
+    }, 1500);
+  }
+  function connectLive() {
+    if (live || !("EventSource" in window)) return;
+    live = new EventSource(LIVE + id);   // reconnects by itself if the connection drops
+    live.onopen = () => { liveUp = true; checkBoot(); };   // anything that happened while it was down
+    live.onerror = () => { liveUp = false; };
+    const on = (ev, f) => live.addEventListener(ev, e => { try { f(JSON.parse(e.data || "{}")); } catch {} });
+    on("identify", gotIdentify);
+    on("boot", d => { bootNews++; if (d.until > Date.now() && !booted) showBoot(d.until, d.reason || ""); });
+    on("unboot", () => { bootNews++; const was = booted; LS.set("boot", null); if (was) location.reload(); });
+  }
 
   // Tabs in this browser share one id, so one note covers them all
   let lastBeat = 0, sentGame = "";
@@ -450,7 +515,7 @@ if ("serviceWorker" in navigator) addEventListener("load", () => navigator.servi
         commit("sessions", details(), "st").catch(e => { if (/403/.test(e.message)) LS.set("nosess", Date.now()); });
       }
     }
-    checkBoot();
+    if (!liveUp) checkBoot();
   }
   // Opening or closing a game updates "Playing" within about 20 seconds
   let soon = 0;
@@ -462,7 +527,7 @@ if ("serviceWorker" in navigator) addEventListener("load", () => navigator.servi
     if (e.isTrusted === false || (e.type === "mousemove" && !e.movementX && !e.movementY)) return;
     evs.forEach(t => removeEventListener(t, human, true));
     t0 = performance.now();
-    setTimeout(() => { beat(); setInterval(beat, 30000); }, 1500);
+    setTimeout(() => { beat(); setInterval(beat, 30000); connectLive(); }, 1500);
   };
   evs.forEach(t => addEventListener(t, human, { capture: true, passive: true }));
   document.addEventListener("visibilitychange", () => { if (lastBeat && !document.hidden) beat(); });
